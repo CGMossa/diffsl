@@ -25,7 +25,8 @@ use inkwell::{
 };
 use llvm_sys::core::{
     LLVMBuildCall2, LLVMGetArgOperand, LLVMGetBasicBlockParent, LLVMGetGlobalParent,
-    LLVMGetInstructionParent, LLVMGetNamedFunction, LLVMGlobalGetValueType, LLVMIsMultithreaded,
+    LLVMGetInstructionParent, LLVMGetMDKindIDInContext, LLVMGetNamedFunction,
+    LLVMGlobalGetValueType, LLVMIsMultithreaded, LLVMSetMetadata,
 };
 use llvm_sys::prelude::{LLVMBuilderRef, LLVMValueRef};
 use pest::Span;
@@ -220,6 +221,11 @@ impl LlvmModule {
         //    .module()
         //    .print_to_file("jit_module_before_post_autodiff_opt.ll")
         //    .unwrap();
+
+        // Enzyme tags reloaded constants (e.g. from differentiating `b * sows_i`) with
+        // `!invariant.group`, which makes LLVM's ADCE pass crash below; strip it first.
+        // See CodeGen::strip_invariant_group_metadata for details (diffsl issue #1).
+        self.codegen().strip_invariant_group_metadata();
 
         let passes = "default<O3>";
         let (codegen, machine) = self.codegen_and_machine_mut();
@@ -4522,5 +4528,49 @@ impl<'ctx> CodeGen<'ctx> {
 
     pub fn module(&self) -> &Module<'ctx> {
         &self.module
+    }
+
+    /// Remove all `!invariant.group` metadata from every instruction in the module.
+    ///
+    /// When Enzyme reverse-differentiates a multiply with a constant operand (e.g.
+    /// `F_i { b * sows_i }` where `b` is an input and `sows` is a constant tensor),
+    /// the adjoint `d_b += d_result * sows` reloads the constant from the
+    /// `enzyme_const_constants` global, and Enzyme tags that cached load with
+    /// `!invariant.group` metadata. LLVM's AggressiveDeadCodeElimination pass then
+    /// null-dereferences while marking those loads live, crashing the process with a
+    /// SIGSEGV during the post-autodiff optimisation pipeline (diffsl issue #1).
+    ///
+    /// `invariant.group` is purely an optimisation hint, so dropping it before the
+    /// optimisation pipeline runs is semantics-preserving; we only forgo a minor
+    /// load-reuse optimisation while avoiding the codegen crash. Additions (and any
+    /// other op whose adjoint does not reload the constant) are unaffected because
+    /// they never produce the metadata in the first place.
+    fn strip_invariant_group_metadata(&self) {
+        let kind = "invariant.group";
+        let kind_id = unsafe {
+            LLVMGetMDKindIDInContext(
+                self.context.as_ctx_ref(),
+                kind.as_ptr() as *const _,
+                kind.len() as u32,
+            )
+        };
+        for function in self.module.get_functions() {
+            for block in function.get_basic_blocks() {
+                let mut inst = block.get_first_instruction();
+                while let Some(instruction) = inst {
+                    if instruction.get_metadata(kind_id).is_some() {
+                        // passing a null metadata ref removes the attachment
+                        unsafe {
+                            LLVMSetMetadata(
+                                instruction.as_value_ref(),
+                                kind_id,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                    }
+                    inst = instruction.get_next_instruction();
+                }
+            }
+        }
     }
 }
