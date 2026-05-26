@@ -1401,6 +1401,57 @@ mod tests {
         }
     }
 
+    generate_tests!(test_sparse_matvec_densified_to_f);
+
+    // Regression test for issue #2: a sparse-matrix contraction assigned directly to F
+    // (`F_i { pw_ij * pa_j }` with sparse `pw`) is now zero-filled to a dense vector
+    // instead of being rejected with "RHS 'F' must have a dense layout". The empty rows
+    // of `pw` must read back as 0. Checks the densified F evaluates correctly on every
+    // backend. `pw` populates rows 1 and 2 only, so F[0] (empty row) must be 0. (On the
+    // LLVM backend this also exercises the issue #1 fix, since the densified contraction
+    // multiplies the constant matrix `pw` by the state-dependent `pa`.)
+    #[allow(dead_code)]
+    fn test_sparse_matvec_densified_to_f<
+        M: CodegenModuleCompile + CodegenModuleJit,
+        T: Scalar + RelativeEq,
+    >() {
+        let full_text = "
+        in_i { tp = 2.0 }
+        pw_ij { (1, 0): 1.0, (2, 2): 1.0 }
+        u_i { 4.0, 6.0, 8.0 }
+        pa_i { u_i / tp }
+        F_i { pw_ij * pa_j }
+        out_i { u_i }
+        ";
+        let model = parse_ds_string(full_text).unwrap();
+        let discrete_model = DiscreteModel::build("$name", &model).unwrap();
+        let compiler = Compiler::<M, T>::from_discrete_model(
+            &discrete_model,
+            Default::default(),
+            Some(full_text),
+        )
+        .unwrap();
+        let (n_states, n_inputs, _no, _nd, _ns, _hm, _hr) = compiler.get_dims();
+        assert_eq!(n_states, 3);
+        let mut data = compiler.get_new_data();
+        let inputs = vec![T::from_f64(2.0).unwrap(); n_inputs];
+        compiler.set_inputs(inputs.as_slice(), data.as_mut_slice(), 0);
+        let mut u0 = vec![T::zero(); n_states];
+        compiler.set_u0(u0.as_mut_slice(), data.as_mut_slice());
+        let mut rr = vec![T::zero(); n_states];
+        compiler.rhs(
+            T::zero(),
+            u0.as_slice(),
+            data.as_mut_slice(),
+            rr.as_mut_slice(),
+        );
+        // F = pw . (u / tp); row 0 is empty -> 0, row 1 = u0[0]/tp = 4/2 = 2,
+        // row 2 = u0[2]/tp = 8/2 = 4.
+        assert_relative_eq!(rr[0], T::zero());
+        assert_relative_eq!(rr[1], T::from_f64(2.0).unwrap());
+        assert_relative_eq!(rr[2], T::from_f64(4.0).unwrap());
+    }
+
     generate_tests!(test_from_discrete_str_common);
 
     #[allow(dead_code)]

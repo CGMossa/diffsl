@@ -128,6 +128,67 @@ impl<'s> DiscreteModel<'s> {
         }
     }
 
+    /// Build an actionable error message for a tensor that is required to be dense
+    /// but ended up with a sparse layout.
+    ///
+    /// `subject` is the human-readable description used at the start of the message
+    /// (e.g. `"RHS 'F'"`), and `name` is the tensor's name (e.g. `"F"`).
+    ///
+    /// The most common way to hit this is contracting with a sparse matrix, e.g.
+    /// `F_i { A_ij * v_j }`, which yields a vector with entries only for the
+    /// populated rows of `A`. The plain "must have a dense layout" message gives no
+    /// hint about why or how to fix it, so we report which entries are missing and
+    /// point at the in-language workaround.
+    fn dense_layout_error(subject: &str, name: &str, built: &Tensor) -> String {
+        let layout = built.layout();
+        let total: usize = layout.shape().iter().product();
+        let present = layout.nnz();
+
+        // For the common 1D (vector) result, list the missing flat indices so the
+        // user can see exactly which rows the expression failed to cover.
+        let detail = if layout.rank() == 1 {
+            let present_rows: std::collections::BTreeSet<usize> =
+                layout.indices().map(|idx| idx[0] as usize).collect();
+            let missing: Vec<String> = (0..total)
+                .filter(|i| !present_rows.contains(i))
+                .take(9)
+                .map(|i| i.to_string())
+                .collect();
+            let ellipsis = if total - present > missing.len() {
+                ", ..."
+            } else {
+                ""
+            };
+            format!(
+                ", but the expression covers only {present} of {total} entries (missing indices: [{}{ellipsis}])",
+                missing.join(", ")
+            )
+        } else {
+            format!(", but the expression reduces to a sparse layout covering only {present} of {total} entries")
+        };
+
+        let mut msg = format!(
+            "{subject} must have a dense layout{detail}. This usually comes from contracting \
+             with a sparse matrix (e.g. `{name}_i {{ A_ij * v_j }}`), which produces a vector \
+             with entries only for the populated rows of `A`."
+        );
+
+        // `F` and `M` always share the state vector's shape, so `+ u_i - u_i` is a
+        // guaranteed-valid dense filler; for other tensors suggest the general form.
+        if name == "F" || name == "M" {
+            msg.push_str(&format!(
+                " To fill the missing entries with zeros, add a dense term of the same shape, \
+                 e.g. `{name}_i {{ ... + u_i - u_i }}`."
+            ));
+        } else {
+            msg.push_str(
+                " To fill the missing entries with zeros, add a dense term of the same shape \
+                 (for example add and then subtract a dense vector).",
+            );
+        }
+        msg
+    }
+
     fn build_array(
         array: &ast::Tensor<'s>,
         env: &mut Env,
@@ -348,7 +409,7 @@ impl<'s> DiscreteModel<'s> {
                             {
                                 if !built.is_dense() {
                                     env.errs_mut().push(ValidationError::new(
-                                        "state 'u' must have a dense layout".to_string(),
+                                        Self::dense_layout_error("state 'u'", "u", &built),
                                         span,
                                     ));
                                 }
@@ -368,8 +429,11 @@ impl<'s> DiscreteModel<'s> {
                             {
                                 if !built.is_dense() {
                                     env.errs_mut().push(ValidationError::new(
-                                        "state derivative 'dudt' must have a dense layout"
-                                            .to_string(),
+                                        Self::dense_layout_error(
+                                            "state derivative 'dudt'",
+                                            "dudt",
+                                            &built,
+                                        ),
                                         span,
                                     ));
                                 }
@@ -383,14 +447,15 @@ impl<'s> DiscreteModel<'s> {
                             }
                         }
                         "F" => {
-                            if let Some(built) =
+                            if let Some(mut built) =
                                 Self::build_array(tensor, &mut env, TensorType::Other)
                             {
+                                // F must be dense (it holds d(state)/dt for every state). A
+                                // sparse expression, e.g. a contraction with a sparse matrix
+                                // `F_i { A_ij * v_j }`, is zero-filled to dense rather than
+                                // rejected (issue #2): an empty matrix row contributes 0.
                                 if !built.is_dense() {
-                                    env.errs_mut().push(ValidationError::new(
-                                        "RHS 'F' must have a dense layout".to_string(),
-                                        span,
-                                    ));
+                                    built.densify();
                                 }
                                 span_f = Some(span);
                                 ret.rhs = built;
@@ -407,14 +472,12 @@ impl<'s> DiscreteModel<'s> {
                             }
                         }
                         "M" => {
-                            if let Some(built) =
+                            if let Some(mut built) =
                                 Self::build_array(tensor, &mut env, TensorType::Other)
                             {
+                                // zero-fill a sparse RHS to dense rather than reject it (issue #2)
                                 if !built.is_dense() {
-                                    env.errs_mut().push(ValidationError::new(
-                                        "LHS 'M' must have a dense layout".to_string(),
-                                        span,
-                                    ));
+                                    built.densify();
                                 }
                                 span_m = Some(span);
                                 ret.lhs = Some(built);
@@ -431,14 +494,12 @@ impl<'s> DiscreteModel<'s> {
                             }
                         }
                         "reset" => {
-                            if let Some(built) =
+                            if let Some(mut built) =
                                 Self::build_array(tensor, &mut env, TensorType::Other)
                             {
+                                // zero-fill a sparse RHS to dense rather than reject it (issue #2)
                                 if !built.is_dense() {
-                                    env.errs_mut().push(ValidationError::new(
-                                        "reset must have a dense layout".to_string(),
-                                        span,
-                                    ));
+                                    built.densify();
                                 }
                                 span_reset = Some(span);
                                 ret.reset = Some(built);
@@ -454,14 +515,12 @@ impl<'s> DiscreteModel<'s> {
                             }
                         }
                         "stop" => {
-                            if let Some(built) =
+                            if let Some(mut built) =
                                 Self::build_array(tensor, &mut env, TensorType::Other)
                             {
+                                // zero-fill a sparse RHS to dense rather than reject it (issue #2)
                                 if !built.is_dense() {
-                                    env.errs_mut().push(ValidationError::new(
-                                        "stop must have a dense layout".to_string(),
-                                        span,
-                                    ));
+                                    built.densify();
                                 }
                                 ret.stop = Some(built);
                             }
@@ -476,14 +535,12 @@ impl<'s> DiscreteModel<'s> {
                             }
                         }
                         "out" => {
-                            if let Some(built) =
+                            if let Some(mut built) =
                                 Self::build_array(tensor, &mut env, TensorType::Other)
                             {
+                                // zero-fill a sparse RHS to dense rather than reject it (issue #2)
                                 if !built.is_dense() {
-                                    env.errs_mut().push(ValidationError::new(
-                                        "output 'out' must have a dense layout".to_string(),
-                                        span,
-                                    ));
+                                    built.densify();
                                 }
                                 if built.rank() > 1 {
                                     env.errs_mut().push(ValidationError::new(
@@ -509,7 +566,7 @@ impl<'s> DiscreteModel<'s> {
                             {
                                 if !built.is_dense() {
                                     env.errs_mut().push(ValidationError::new(
-                                        "input 'in' must have a dense layout".to_string(),
+                                        Self::dense_layout_error("input 'in'", "in", &built),
                                         span,
                                     ));
                                 }
@@ -995,6 +1052,50 @@ mod tests {
         execution::Translation,
         parser::{parse_ds_string, parse_ms_string},
     };
+
+    // Regression test for issue #2: a sparse-matrix contraction assigned directly to F
+    // used to be rejected with "RHS 'F' must have a dense layout". A sparse matrix `pw`
+    // with only rows {1, 2} populated leaves row 0 missing from the contraction result,
+    // so F came out sparse. It is now densified (row 0 contributes 0), so the model
+    // builds and F has a dense layout covering every state.
+    #[test]
+    fn test_sparse_matvec_to_f_is_densified() {
+        let text = "
+            in_i { tp = 28.0 }
+            pw_ij { (1, 0): 1.0, (2, 2): 1.0 }
+            u_i { 1.0, 0.0, 0.0 }
+            pa_i { u_i / tp }
+            F_i { pw_ij * pa_j }
+            out_i { u_i }
+        ";
+        let model = parse_ds_string(text).unwrap();
+        let discrete = DiscreteModel::build("$name", &model)
+            .unwrap_or_else(|e| panic!("should build: {}", e.as_error_message(text)));
+        assert!(discrete.rhs().is_dense(), "F should be densified");
+        assert_eq!(discrete.rhs().shape().to_vec(), vec![3]);
+        assert_eq!(discrete.rhs().nnz(), 3);
+    }
+
+    // The structural tensors (u, dudt, in) are enumerated by the user, so a sparse
+    // layout there signals a real definition mistake rather than a contraction result;
+    // those still error, now with an actionable message (issue #2).
+    #[test]
+    fn test_sparse_state_still_errors_with_hint() {
+        let text = "
+            u_i { (0): 1.0, (2): 3.0 }
+            F_i { u_i }
+            out_i { u_i }
+        ";
+        let model = parse_ds_string(text).unwrap();
+        let err = DiscreteModel::build("$name", &model)
+            .expect_err("a sparse state vector should be rejected");
+        let msg = err.as_error_message(text);
+        assert!(
+            msg.contains("state 'u' must have a dense layout"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("missing indices: [1]"), "got: {msg}");
+    }
 
     #[test]
     fn test_circuit_model() {

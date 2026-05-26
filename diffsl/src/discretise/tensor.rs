@@ -60,6 +60,19 @@ impl<'s> TensorBlock<'s> {
         }
     }
 
+    /// Replace this block's layouts (both the block layout and the expression layout)
+    /// with dense equivalents of the same shape, so that codegen iterates over every
+    /// element rather than only the structurally non-zero ones. Missing sparse entries
+    /// read back as zero, so the dense result is the correct zero-filled version.
+    pub fn densify(&mut self) {
+        let mut layout = self.layout.as_ref().clone();
+        layout.to_dense();
+        self.layout = ArcLayout::new(layout);
+        let mut expr_layout = self.expr_layout.as_ref().clone();
+        expr_layout.to_dense();
+        self.expr_layout = ArcLayout::new(expr_layout);
+    }
+
     pub fn shape(&self) -> &Shape {
         self.layout.shape()
     }
@@ -213,6 +226,24 @@ impl<'s> Tensor<'s> {
 
     pub fn set_name(&mut self, name: &'s str) {
         self.name = name;
+    }
+
+    /// Make this tensor dense by densifying every block and the tensor layout.
+    ///
+    /// Used for tensors that are required to be dense (e.g. `F`, the state
+    /// derivative) when their defining expression reduces to a sparse layout, such as
+    /// a contraction with a sparse matrix (`F_i { A_ij * v_j }`). Densifying the block
+    /// layouts routes codegen down the dense path, which iterates over every element
+    /// and reads missing sparse entries back as zero. This matches the mathematical
+    /// result (a matrix row with no stored entries contributes zero to the product),
+    /// so the only effect is to materialise those zeros instead of rejecting the model.
+    pub fn densify(&mut self) {
+        for blk in self.elmts.iter_mut() {
+            blk.densify();
+        }
+        let mut layout = self.layout.as_ref().clone();
+        layout.to_dense();
+        self.layout = ArcLayout::new(layout);
     }
 }
 
